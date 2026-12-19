@@ -45,6 +45,9 @@ date: 2026-12-17 18:25:53
 - [比赛导出为可打印版本](http://snowflavour.cn/files/contest-print.user.js)，需要一个 API Key，推荐用 deepseek api，支持联网搜索
 - [比赛未做题目](http://snowflavour.cn/files/unsolved-problem.user.js)
 
+## ?
+- [在洛谷的题目广告放 B 站视频](http://snowflavour.cn/files/bilibili-luogu.user.js)
+
 # Login
 ## General
 - [Google](https://accounts.google.com)
