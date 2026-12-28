@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VJ 比赛题目 AI 题意与题解导出工具
 // @namespace    http://tampermonkey.net/
-// @version      2.4
+// @version      2.5
 // @description  在 VJudge 比赛页面自动提取题目、获取 AC 代码快照与 QOJ 最短解、提取题面（支持文字/PDF），支持 OpenAI 兼容格式（含 DeepSeek 联网搜索）与 Gemini 原生 API 生成简明题意与简短题解，支持单题独立生成与整场批量导出，并整理为适合打印的 HTML
 // @author       You
 // @match        https://vjudge.net/contest/*
@@ -30,6 +30,8 @@
     const MAX_STATUS_PAGES = 3;
     const QOJ_MAX_PAGES = 5;
     const MAX_SOURCE_LENGTH_BYTES = 10 * 1024;
+    const NO_EDITORIAL_SENTINEL = '[[NO_VERIFIED_EDITORIAL]]';
+    const CACHE_KEY_PREFIX = 'vj_ai_results_cache_';
 
     const STORAGE_KEYS = {
         provider: 'vj_ai_provider',
@@ -158,6 +160,66 @@
     function isDeepSeekConfig(config) {
         return config.provider === 'openai' &&
             (/deepseek/i.test(config.model || '') || /api\.deepseek\.com/i.test(config.baseUrl || ''));
+    }
+
+    function getContestCacheKey(contestData) {
+        const match = location.pathname.match(/\/contest\/(\d+)/);
+        const contestId = match ? match[1] : (contestData?.id || location.pathname.replace(/[^a-zA-Z0-9_-]/g, '_'));
+        return `${CACHE_KEY_PREFIX}${contestId}`;
+    }
+
+    function getProblemCacheKey(problem, idx) {
+        const oj = (problem.oj || '').trim();
+        const probNum = (problem.probNum || '').trim();
+        if (oj || probNum) return `${oj}:${probNum}`;
+        return `idx:${idx}`;
+    }
+
+    function loadContestCache(contestData) {
+        try {
+            const raw = GM_getValue(getContestCacheKey(contestData), {});
+            return (raw && typeof raw === 'object') ? raw : {};
+        } catch (err) {
+            console.warn('[VJ AI Exporter] 读取本地缓存失败:', err);
+            return {};
+        }
+    }
+
+    function saveContestCache(contestData, cacheObj) {
+        try {
+            GM_setValue(getContestCacheKey(contestData), cacheObj);
+        } catch (err) {
+            console.warn('[VJ AI Exporter] 保存本地缓存失败:', err);
+        }
+    }
+
+    function clearContestCache(contestData) {
+        try {
+            GM_setValue(getContestCacheKey(contestData), {});
+        } catch (err) {
+            console.warn('[VJ AI Exporter] 清空本地缓存失败:', err);
+        }
+    }
+
+    function serializeResultForCache(res) {
+        if (!res || !res.summary) return null;
+        return {
+            summary: res.summary,
+            editorial: res.editorial || null,
+            usedWebSearch: Boolean(res.usedWebSearch),
+            usedWebSearchOnlyFallback: Boolean(res.usedWebSearchOnlyFallback),
+            codeError: res.codeError || null,
+            editorialError: res.editorialError || null,
+            acCode: res.acCode ? {
+                type: res.acCode.type,
+                runId: res.acCode.runId,
+                author: res.acCode.author,
+                language: res.acCode.language,
+                fileSize: res.acCode.fileSize,
+                source: res.acCode.source
+            } : null,
+            savedAt: Date.now()
+        };
     }
 
     function generateCopyText(problems) {
@@ -815,15 +877,24 @@
         return /image|图片|8192|pixels|image_url|content\[1\]/i.test(msg);
     }
 
+    function isNoEditorialSentinel(text) {
+        const cleaned = String(text || '').trim();
+        return cleaned === NO_EDITORIAL_SENTINEL || cleaned.includes(NO_EDITORIAL_SENTINEL);
+    }
+
     function buildEditorialPrompt(problem, acCode, useWebSearch) {
         const probLabel = `${problem.title || problem.probNum} (${problem.oj}-${problem.probNum})`;
         const originLink = getOriginLink(problem);
 
         let introLine = '';
+        const extraRules = [];
         if (useWebSearch && acCode) {
             introLine = `请结合上面的题面与提供的 AC 正解代码，并调用联网搜索工具搜索该题目（原题链接：${originLink} ）的官方或高赞题解进行补充印证，写一份简短的中文题解。`;
         } else if (useWebSearch && !acCode) {
             introLine = `目前暂未获取到 AC 代码。请结合上面的题面，使用联网搜索工具搜索该题目（原题链接：${originLink} ）的题解资料，整理并写出一份简短的中文题解。`;
+            extraRules.push(
+                `7. 【防幻觉硬性要求】你必须能够确认搜索到的资料确实对应本题（题号、标题或核心题面一致）。如果没能搜索到**可以确保**是这个题目的题解，请绝对不要自行编造、猜测或强行套用其他题目的做法，而是仅原样输出 ${NO_EDITORIAL_SENTINEL} ，不要输出任何其他文字。`
+            );
         } else if (acCode && acCode.source === 'qoj-shortest') {
             introLine = '请结合上面的题面与下方从 QOJ 获取的最短 AC 提交代码，分析其核心算法与关键实现思路，写一份简短的中文题解。（注意：该代码为按长度排序的最短提交，可能包含紧凑写法或宏定义，请直接提炼核心解题逻辑并用通俗语言说明。）';
         } else {
@@ -839,7 +910,8 @@
             '3. 尽可能多地使用通俗易懂的自然语言而不是复杂公式；',
             '4. 篇幅简短精炼，不要贴出原代码；',
             '5. 如需写数学公式，请务必使用 $...$（行内）或 $$...$$（块级）包裹，不要使用 \\(...\\) 或 \\[...\\]。',
-            '6. 不要使用大量的列表，将段数控制在三段以内，越少越好。如果有需要推导的内容，请使用自然语言为主的方式提供过程'
+            '6. 不要使用大量的列表，将段数控制在三段以内，越少越好。如果有需要推导的内容，请使用自然语言为主的方式提供过程',
+            ...extraRules
         ].join('\n');
     }
 
@@ -968,6 +1040,13 @@
             } catch (fallbackErr) {
                 editorialError = `${editorialError}；回退联网搜索也失败: ${fallbackErr?.message || String(fallbackErr)}`;
             }
+        }
+
+        const isWebSearchOnly = canUseWebSearch && (!acCode || usedWebSearchOnlyFallback);
+        if (isWebSearchOnly && editorial && isNoEditorialSentinel(editorial)) {
+            console.log('[VJ AI Exporter] 模型声明联网搜索未找到可确认的题解:', probLabel);
+            editorial = null;
+            editorialError = '联网搜索未找到可确认对应该题的题解，已跳过以防止幻觉';
         }
 
         return {
@@ -1370,6 +1449,7 @@
         const old = document.getElementById(PANEL_ID);
         if (old) old.remove();
 
+        const cacheStore = loadContestCache(contestData);
         const results = problems.map((p, i) => ({ problem: p, index: i, status: 'pending' }));
         const rowRunning = new Array(problems.length).fill(false);
         let generatedHtml = '';
@@ -1557,7 +1637,9 @@
             }
         });
 
-        configBar.append(providerWrap, apiKeyField.wrap, modelField.wrap, baseUrlField.wrap, webSearchWrap);
+        const clearCacheBtn = makeBtn('清空本地缓存', '#6c757d');
+        clearCacheBtn.title = '清除当前比赛已缓存在浏览器中的题意与题解结果';
+        configBar.append(providerWrap, apiKeyField.wrap, modelField.wrap, baseUrlField.wrap, webSearchWrap, clearCacheBtn);
 
         // 题目状态列表
         const listWrap = document.createElement('div');
@@ -1617,8 +1699,37 @@
             rowElements[idx].statusText.style.color = color;
         }
 
+        function formatDoneStatusTags(res) {
+            const tags = [];
+            if (res.usedWebSearchOnlyFallback) {
+                tags.push('图片失败→仅联网搜索');
+            } else {
+                if (res.acCode) {
+                    tags.push(res.acCode.source === 'qoj-shortest' ? `QOJ最短 #${res.acCode.runId}` : `AC #${res.acCode.runId}`);
+                }
+                if (res.usedWebSearch) {
+                    tags.push('联网搜索');
+                }
+            }
+            return tags;
+        }
+
+        function updateBatchButtonLabel() {
+            if (isBatchRunning) return;
+            const summaryCount = results.filter(r => r.summary).length;
+            const remainCount = problems.length - summaryCount;
+            if (summaryCount === 0) {
+                runBtn.textContent = '生成全部题解 HTML';
+            } else if (remainCount > 0) {
+                runBtn.textContent = `补全剩余题解 (${remainCount})`;
+            } else {
+                runBtn.textContent = '全部已生成';
+            }
+        }
+
         function refreshOutputButtons() {
             const doneCount = results.filter(r => r.summary || r.error).length;
+            const summaryCount = results.filter(r => r.summary).length;
             if (doneCount > 0) {
                 generatedHtml = buildPrintableHtml(contestData, results);
                 openHtmlBtn.disabled = false;
@@ -1626,9 +1737,50 @@
                 downloadHtmlBtn.disabled = false;
                 downloadHtmlBtn.style.backgroundColor = '#28a745';
                 if (!isBatchRunning) {
-                    titleSpan.textContent = `📋 比赛题目（已生成 ${doneCount} / ${problems.length} 道）`;
+                    titleSpan.textContent = `📋 比赛题目（已生成 ${summaryCount} / ${problems.length} 道）`;
+                }
+            } else {
+                generatedHtml = '';
+                openHtmlBtn.disabled = true;
+                openHtmlBtn.style.backgroundColor = '#6c757d';
+                downloadHtmlBtn.disabled = true;
+                downloadHtmlBtn.style.backgroundColor = '#6c757d';
+                if (!isBatchRunning) {
+                    titleSpan.textContent = `📋 比赛题目（共 ${problems.length} 道）`;
                 }
             }
+            updateBatchButtonLabel();
+        }
+
+        function restoreCachedResults() {
+            problems.forEach((p, i) => {
+                const key = getProblemCacheKey(p, i);
+                const cached = cacheStore[key];
+                if (!cached || !cached.summary) return;
+                results[i] = {
+                    problem: p,
+                    index: i,
+                    acCode: cached.acCode || null,
+                    statement: null,
+                    summary: cached.summary,
+                    editorial: cached.editorial || null,
+                    usedWebSearch: Boolean(cached.usedWebSearch),
+                    usedWebSearchOnlyFallback: Boolean(cached.usedWebSearchOnlyFallback),
+                    codeError: cached.codeError || null,
+                    editorialError: cached.editorialError || null,
+                    error: null
+                };
+                if (cached.editorial) {
+                    const tags = formatDoneStatusTags(results[i]);
+                    tags.push('已缓存');
+                    updateRowStatus(i, `✅ 完成 (${tags.join(' + ')})`, '#4caf50');
+                } else {
+                    const reason = cached.editorialError || cached.codeError || '无题解';
+                    updateRowStatus(i, `⚠️ 仅生成题意 (已缓存 · ${reason})`, '#ffb74d');
+                }
+                setRowButtonState(i, '重新生成', '#2b6cb0', false);
+            });
+            refreshOutputButtons();
         }
 
         function getConfig() {
@@ -1712,21 +1864,17 @@
                     error: null
                 };
 
+                const serialized = serializeResultForCache(results[idx]);
+                if (serialized) {
+                    cacheStore[getProblemCacheKey(p, idx)] = serialized;
+                    saveContestCache(contestData, cacheStore);
+                }
+
                 if (editorial) {
-                    const tags = [];
-                    if (usedWebSearchOnlyFallback) {
-                        tags.push('图片失败→仅联网搜索');
-                    } else {
-                        if (acCode) {
-                            tags.push(acCode.source === 'qoj-shortest' ? `QOJ最短 #${acCode.runId}` : `AC #${acCode.runId}`);
-                        }
-                        if (usedWebSearch) {
-                            tags.push('联网搜索');
-                        }
-                    }
+                    const tags = formatDoneStatusTags(results[idx]);
                     updateRowStatus(idx, `✅ 完成 (${tags.join(' + ')})`, '#4caf50');
                 } else {
-                    const reason = codeError || editorialError || '无题解';
+                    const reason = editorialError || codeError || '无题解';
                     updateRowStatus(idx, `⚠️ 仅生成题意 (${reason})`, '#ffb74d');
                 }
                 setRowButtonState(idx, '重新生成', '#2b6cb0', false);
@@ -1764,6 +1912,18 @@
                 return;
             }
 
+            const uncachedIndices = problems
+                .map((_, i) => i)
+                .filter(i => !results[i] || !results[i].summary);
+
+            let targetIndices = uncachedIndices;
+            if (targetIndices.length === 0) {
+                if (!confirm('当前比赛所有题目均已生成并缓存在浏览器中，是否强制重新生成全部？')) {
+                    return;
+                }
+                targetIndices = problems.map((_, i) => i);
+            }
+
             isBatchRunning = true;
             runBtn.disabled = true;
             runBtn.textContent = '处理中...';
@@ -1775,18 +1935,29 @@
             }
 
             let finishedCount = 0;
-            titleSpan.textContent = `⏳ 并行处理中（已完成 0 / ${problems.length} 道）`;
-            await Promise.all(problems.map(async (_, i) => {
+            const totalToRun = targetIndices.length;
+            titleSpan.textContent = `⏳ 并行处理中（本次已完成 0 / ${totalToRun} 道）`;
+            await Promise.all(targetIndices.map(async (i) => {
                 await processSingleProblem(i);
                 finishedCount++;
-                titleSpan.textContent = `⏳ 并行处理中（已完成 ${finishedCount} / ${problems.length} 道）`;
+                titleSpan.textContent = `⏳ 并行处理中（本次已完成 ${finishedCount} / ${totalToRun} 道）`;
             }));
 
             isBatchRunning = false;
             runBtn.disabled = false;
-            runBtn.textContent = '重新生成全部 HTML';
             runBtn.style.backgroundColor = '#e67e22';
-            titleSpan.textContent = `✅ 处理完成（共 ${problems.length} 道）`;
+            refreshOutputButtons();
+        });
+
+        clearCacheBtn.addEventListener('click', () => {
+            if (!confirm('确定清空当前比赛在浏览器中缓存的所有题意与题解吗？')) return;
+            Object.keys(cacheStore).forEach(k => delete cacheStore[k]);
+            clearContestCache(contestData);
+            problems.forEach((p, i) => {
+                results[i] = { problem: p, index: i, status: 'pending' };
+                updateRowStatus(i, '待处理', '#aaa');
+                setRowButtonState(i, '生成', '#007bff', false);
+            });
             refreshOutputButtons();
         });
 
@@ -1816,6 +1987,8 @@
             body.style.display = isHidden ? 'block' : 'none';
             toggleBtn.textContent = isHidden ? '折叠' : '展开';
         });
+
+        restoreCachedResults();
     }
 
     function tryRender() {
