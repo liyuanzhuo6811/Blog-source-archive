@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VJ 比赛题目 AI 题意与题解导出工具
 // @namespace    http://tampermonkey.net/
-// @version      2.3
+// @version      2.4
 // @description  在 VJudge 比赛页面自动提取题目、获取 AC 代码快照与 QOJ 最短解、提取题面（支持文字/PDF），支持 OpenAI 兼容格式（含 DeepSeek 联网搜索）与 Gemini 原生 API 生成简明题意与简短题解，支持单题独立生成与整场批量导出，并整理为适合打印的 HTML
 // @author       You
 // @match        https://vjudge.net/contest/*
@@ -29,6 +29,7 @@
     const SNAPSHOT_POLL_MAX = 14;
     const MAX_STATUS_PAGES = 3;
     const QOJ_MAX_PAGES = 5;
+    const MAX_SOURCE_LENGTH_BYTES = 10 * 1024;
 
     const STORAGE_KEYS = {
         provider: 'vj_ai_provider',
@@ -288,8 +289,17 @@
         return null;
     }
 
+    function isValidSourceLength(row) {
+        if (row.sourceLength === null || row.sourceLength === undefined || row.sourceLength === '') {
+            return false;
+        }
+        const len = Number(row.sourceLength);
+        return Number.isFinite(len) && len > 0 && len <= MAX_SOURCE_LENGTH_BYTES;
+    }
+
     async function fetchAcCode(problem, onProgress) {
         let triedCount = 0;
+        let skippedCount = 0;
 
         for (let page = 0; page < MAX_STATUS_PAGES; page++) {
             const start = page * 20;
@@ -299,8 +309,13 @@
             if (acRows.length === 0) break;
 
             for (const row of acRows) {
+                if (!isValidSourceLength(row)) {
+                    skippedCount++;
+                    console.log(`[VJ AI Exporter] #${row.runId} 跳过（sourceLength=${row.sourceLength}，要求 ≤ ${MAX_SOURCE_LENGTH_BYTES} B）`);
+                    continue;
+                }
                 triedCount++;
-                onProgress(`尝试获取代码快照 #${row.runId} (${row.userName || '未知用户'})...`);
+                onProgress(`尝试获取代码快照 #${row.runId} (${row.userName || '未知用户'}, ${row.sourceLength} B)...`);
                 const result = await tryFetchCodeForRun(row);
                 if (result) {
                     return result;
@@ -308,7 +323,7 @@
             }
         }
 
-        throw new Error(`未找到可访问的 AC 代码（共尝试 ${triedCount} 条 AC 记录）`);
+        throw new Error(`未找到长度 ≤ 10KB 且可访问的 AC 代码（共尝试 ${triedCount} 条，跳过超长/无长度 ${skippedCount} 条）`);
     }
 
     // ---- QOJ 最短解获取 ----
@@ -795,6 +810,11 @@
         return text;
     }
 
+    function isImageUploadError(err) {
+        const msg = String(err?.message || err || '');
+        return /image|图片|8192|pixels|image_url|content\[1\]/i.test(msg);
+    }
+
     function buildEditorialPrompt(problem, acCode, useWebSearch) {
         const probLabel = `${problem.title || problem.probNum} (${problem.oj}-${problem.probNum})`;
         const originLink = getOriginLink(problem);
@@ -924,11 +944,38 @@
         ]);
 
         if (sumRes.status === 'rejected') throw sumRes.reason;
+
+        let editorial = edRes.status === 'fulfilled' ? edRes.value : null;
+        let editorialError = edRes.status === 'rejected' ? (edRes.reason?.message || String(edRes.reason)) : null;
+        let usedWebSearchOnlyFallback = false;
+
+        if (
+            edRes.status === 'rejected' &&
+            acCode &&
+            acCode.type === 'image' &&
+            canUseWebSearch &&
+            isImageUploadError(edRes.reason)
+        ) {
+            console.warn('[VJ AI Exporter] 图片上传失败，回退为仅联网搜索重试:', editorialError);
+            onProgress('图片上传失败，改为仅使用 DeepSeek 联网搜索重试题解...');
+            try {
+                const fallbackPrompt = buildEditorialPrompt(problem, null, true);
+                editorial = await callOpenAiApi(config, [
+                    { type: 'text', text: `${stmtText}\n\n${fallbackPrompt}` }
+                ], editorialExtraPayload);
+                editorialError = null;
+                usedWebSearchOnlyFallback = true;
+            } catch (fallbackErr) {
+                editorialError = `${editorialError}；回退联网搜索也失败: ${fallbackErr?.message || String(fallbackErr)}`;
+            }
+        }
+
         return {
             summary: sumRes.value,
-            editorial: edRes.status === 'fulfilled' ? edRes.value : null,
-            editorialError: edRes.status === 'rejected' ? (edRes.reason?.message || String(edRes.reason)) : null,
-            usedWebSearch: canUseWebSearch
+            editorial,
+            editorialError,
+            usedWebSearch: canUseWebSearch,
+            usedWebSearchOnlyFallback
         };
     }
 
@@ -1647,18 +1694,19 @@
                     }
                 }
 
-                const { summary, editorial, editorialError, usedWebSearch } = await generateSummaryAndEditorial(
+                const { summary, editorial, editorialError, usedWebSearch, usedWebSearchOnlyFallback } = await generateSummaryAndEditorial(
                     config, p, statement, acCode, onProgress
                 );
 
                 results[idx] = {
                     problem: p,
                     index: idx,
-                    acCode,
+                    acCode: usedWebSearchOnlyFallback ? null : acCode,
                     statement,
                     summary,
                     editorial,
                     usedWebSearch,
+                    usedWebSearchOnlyFallback: Boolean(usedWebSearchOnlyFallback),
                     codeError,
                     editorialError,
                     error: null
@@ -1666,11 +1714,15 @@
 
                 if (editorial) {
                     const tags = [];
-                    if (acCode) {
-                        tags.push(acCode.source === 'qoj-shortest' ? `QOJ最短 #${acCode.runId}` : `AC #${acCode.runId}`);
-                    }
-                    if (usedWebSearch) {
-                        tags.push('联网搜索');
+                    if (usedWebSearchOnlyFallback) {
+                        tags.push('图片失败→仅联网搜索');
+                    } else {
+                        if (acCode) {
+                            tags.push(acCode.source === 'qoj-shortest' ? `QOJ最短 #${acCode.runId}` : `AC #${acCode.runId}`);
+                        }
+                        if (usedWebSearch) {
+                            tags.push('联网搜索');
+                        }
                     }
                     updateRowStatus(idx, `✅ 完成 (${tags.join(' + ')})`, '#4caf50');
                 } else {
